@@ -13,7 +13,10 @@
  * authserver 会拿不到回跳，或者回跳后 identity 认不出这次认证。
  *
  * 密码只在这一次登录里存在：本模块不接受「保存密码」，也不写盘。
- * 缓存的是 cookie（data/.lms-session.json，0600），失效才需要再登录一次。
+ * 缓存的是 cookie（data/users/<owner>/lms.json，0600），失效才需要再登录一次。
+ *
+ * 会话按归属键分目录存，因为公网上有很多人共用同一个服务端进程：存在一个文件里
+ * 就是 A 登录完 B 直接看到 A 的作业。
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -24,7 +27,17 @@ const UA =
 
 const LMS = "https://lms.szu.edu.cn";
 const DATA_DIR = path.resolve("data");
+const USERS_DIR = path.join(DATA_DIR, "users");
+
+/** 兼容旧引用的路径常量（不再作为实际存储位置） */
 export const LMS_SESSION_FILE = path.join(DATA_DIR, ".lms-session.json");
+
+function lmsFile(owner: string) {
+  if (!/^[a-f0-9]{32}$/.test(owner)) throw new Error("归属键格式不对");
+  const dir = path.join(USERS_DIR, owner);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return path.join(dir, "lms.json");
+}
 
 // ---------- 密码加密（与 authserver 前端 encrypt.js 等价） ----------
 
@@ -128,7 +141,11 @@ export interface LoginResult {
  * 走完三跳登录，成功后把 lms 的 cookie 写进缓存。
  * 密码用完即弃，函数返回后不再有任何引用。
  */
-export async function loginLms(username: string, password: string): Promise<LoginResult> {
+export async function loginLms(
+  username: string,
+  password: string,
+  owner: string
+): Promise<LoginResult> {
   const jar = new Jar();
 
   // 1) 三跳：lms → identity cas → identity broker → authserver 登录页
@@ -223,7 +240,7 @@ export async function loginLms(username: string, password: string): Promise<Logi
     };
   }
 
-  saveSession(jar.dumpLms());
+  saveSession(owner, jar.dumpLms());
 
   // 学号从 /api/user 读；这个接口对部分账号返回 403，那就退回用登录时的学号
   let studentId: string | null = null;
@@ -242,19 +259,70 @@ export async function loginLms(username: string, password: string): Promise<Logi
   return { ok: true, studentId };
 }
 
-export function saveSession(dump: [string, string[]][]) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(LMS_SESSION_FILE, JSON.stringify(dump), "utf-8");
+/**
+ * 统一认证会话的 dump 形状，与 `lib/szu/cas.ts` 的 `CookieJar.dump()` 一致。
+ */
+export type CasDump = [string, [string, string][]][];
+
+/**
+ * 用统一认证里那枚 CAS 票据（CASTGC）单点进畅课，不碰密码。
+ *
+ * 为什么必须「顺手」做：TGT 有生命周期（几小时），
+ * 隔一段时间再拿旧票据来换，authserver 会直接把登录页糊回来。
+ * 所以调用点只有一处 —— `/api/auth/szu` 刚登录成功、TGT 最新鲜的那一刻。
+ *
+ * 失败不算错：畅课挂了 / 账号没开通，都不该影响主流程（课表已经拿到了）。
+ */
+export async function ssoIntoLms(dump: CasDump): Promise<{
+  ok: boolean;
+  jar: Jar;
+  message?: string;
+}> {
+  const jar = new Jar();
+  for (const [d, pairs] of dump || []) {
+    jar.store.set(d, new Map(pairs));
+  }
+
+  // 跟完 lms → identity → identity broker → authserver 这条链。
+  // 票据有效时，authserver 会在中途直接 302 带 ticket 回去，不会停下来要密码。
+  let url = `${LMS}/login`;
+  let landed = "";
+  for (let i = 0; i < 8; i++) {
+    const res = await go(jar, url);
+    const loc = res.headers.get("location");
+    if (!loc) {
+      landed = await res.text();
+      break;
+    }
+    url = new URL(loc, url).toString();
+  }
+
+  if (/pwdEncryptSalt/.test(landed)) {
+    return { ok: false, jar, message: "统一认证票据已过期" };
+  }
+
+  // 用接口验真身：比看页面标题可靠（页面 200 不代表有会话）
+  const probe = await go(jar, `${LMS}/api/todos`);
+  const ct = probe.headers.get("content-type") || "";
+  if (probe.status !== 200 || !ct.includes("json")) {
+    return { ok: false, jar, message: "畅课没有接受这次单点登录" };
+  }
+  return { ok: true, jar };
+}
+
+export function saveSession(owner: string, dump: [string, string[]][]) {
+  const file = lmsFile(owner);
+  fs.writeFileSync(file, JSON.stringify(dump), "utf-8");
   try {
-    fs.chmodSync(LMS_SESSION_FILE, 0o600);
+    fs.chmodSync(file, 0o600);
   } catch {
     // Windows 上 chmod 基本无效，忽略
   }
 }
 
-export function loadSession(): Jar | null {
+export function loadSession(owner: string): Jar | null {
   try {
-    const dump = JSON.parse(fs.readFileSync(LMS_SESSION_FILE, "utf-8")) as [string, string[]][];
+    const dump = JSON.parse(fs.readFileSync(lmsFile(owner), "utf-8")) as [string, string[]][];
     if (!Array.isArray(dump) || !dump.length) return null;
     return Jar.fromLmsDump(dump);
   } catch {
@@ -262,17 +330,17 @@ export function loadSession(): Jar | null {
   }
 }
 
-export function clearSession() {
+export function clearSession(owner: string) {
   try {
-    fs.unlinkSync(LMS_SESSION_FILE);
+    fs.unlinkSync(lmsFile(owner));
   } catch {
     // 本来就没有
   }
 }
 
-export function sessionAgeDays(): number | null {
+export function sessionAgeDays(owner: string): number | null {
   try {
-    return (Date.now() - fs.statSync(LMS_SESSION_FILE).mtimeMs) / 86400_000;
+    return (Date.now() - fs.statSync(lmsFile(owner)).mtimeMs) / 86400_000;
   } catch {
     return null;
   }

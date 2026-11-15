@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
 import { createEvent, eventExistsBySourceUrl } from "@/lib/data";
+import { extractLocation } from "@/lib/location.mjs";
+import { boardGroup, writeBoardMetadata } from "@/lib/board-taxonomy.mjs";
+import { guardIngestToken } from "@/lib/local-only";
 import type { EventKind } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -50,9 +53,19 @@ interface BoardItem {
   department?: string | null;
   publishedAt?: string | null;
   content?: string;
+  category?: string;
+  boardGroup?: string;
 }
 
 export async function POST(request: Request) {
+  /**
+   * 这个接口往「全校可见」的 events 表插行，等于发布全校通知的权限。
+   * 本机跑时无所谓，公网上必须凭令牌：没配 INGEST_TOKEN 就直接关闭，
+   * 不提供「默认放行」这种便利。
+   */
+  const denied = guardIngestToken(request);
+  if (denied) return denied;
+
   let body: { items?: BoardItem[] };
   try {
     body = await request.json();
@@ -79,15 +92,16 @@ export async function POST(request: Request) {
         skipped++;
         continue;
       }
+      const group = boardGroup(item.boardGroup) || boardGroup(item.category);
+      const note = [item.department, item.content?.slice(0, 300)].filter(Boolean).join("｜") || undefined;
       await createEvent({
         kind: classify(item.title),
         title: item.title.slice(0, 120),
         startAt: toStartAt(item.publishedAt),
         allDay: true,
         link: item.url,
-        note: [item.department, item.content?.slice(0, 300)]
-          .filter(Boolean)
-          .join("｜") || undefined,
+        note: group ? writeBoardMetadata(note, group.id) : note,
+        location: extractLocation(item.content || "").location ?? undefined,
         scope: "school",
         source: "board",
         sourceUrl: item.url,

@@ -4,10 +4,12 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CalEvent, Ddl } from "@/lib/types";
 import { listEvents } from "@/lib/data";
 import { buildDeadlines, sourceLabel, type DeadlineSource, type UnifiedDeadline } from "@/lib/deadlines";
+import { hasExplicitClock, stripDeadlinePrefix } from "@/lib/deadline.mjs";
 import {
   addDdl,
   loadDdls,
   loadDoneKeys,
+  LOCAL_CHANGE_EVENT,
   removeDdl,
   setDdlStatus,
   toggleDoneKey,
@@ -17,14 +19,18 @@ import LmsSync from "./LmsSync";
 const HOUR = 3600 * 1000;
 type Filter = "all" | "pending" | "done";
 
-function formatDue(iso: string) {
+/**
+ * 截止时刻的展示。
+ *
+ * 公文通/官网里只写了日期的截止，采集器会补成当天 23:59 以便排序；
+ * 那个 23:59 不是原文，`withTime=false` 时只显示日期，避免误导。
+ */
+function formatDue(iso: string, withTime = true) {
   return new Intl.DateTimeFormat("zh-CN", {
     month: "numeric",
     day: "numeric",
     weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
+    ...(withTime ? { hour: "2-digit", minute: "2-digit", hour12: false } : {}),
   }).format(new Date(iso));
 }
 
@@ -74,6 +80,8 @@ function DdlCard({
 }) {
   const r = remainingText(d.dueAt, now);
   const done = d.status === "done";
+  const hasClock = hasExplicitClock(d.note);
+  const noteBody = stripDeadlinePrefix(d.note);
   return (
     <article className={`rounded-xl bg-white p-4 shadow-sm transition-opacity ${done ? "opacity-50" : ""}`}>
       <div className="flex flex-wrap items-center gap-2">
@@ -96,8 +104,9 @@ function DdlCard({
         )}
       </div>
       <div className="mt-2 text-sm text-gray-500">
-        截止：{formatDue(d.dueAt)}
-        {d.note && <span className="ml-3 text-gray-400">{d.note.slice(0, 90)}</span>}
+        截止：{formatDue(d.dueAt, hasClock)}
+        {!hasClock && <span className="ml-1 text-gray-400">（原文只写了日期）</span>}
+        {noteBody && <span className="ml-3 text-gray-400">{noteBody.slice(0, 90)}</span>}
       </div>
       <div className="mt-3 flex items-center gap-3 text-sm">
         <button
@@ -159,7 +168,20 @@ export default function DdlPanel() {
   useEffect(() => {
     refresh();
     const timer = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(timer);
+    /**
+     * 本机 ddls 变了就重新读一遍。
+     *
+     * storage 只覆盖「别的标签页」写入，本页自己写收不到 ——
+     * 登录时自动同步畅课作业就是本页写入，没有这一条的话
+     * DDL 页会一直空着，用户以为同步失败。
+     */
+    window.addEventListener(LOCAL_CHANGE_EVENT, refresh);
+    window.addEventListener("storage", refresh);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener(LOCAL_CHANGE_EVENT, refresh);
+      window.removeEventListener("storage", refresh);
+    };
   }, [refresh]);
 
   const all = useMemo(() => buildDeadlines(ddls, events, doneKeys), [ddls, events, doneKeys]);
@@ -200,7 +222,11 @@ export default function DdlPanel() {
     tag === "all" ? list : list.filter((d) => d.tag === tag);
 
   const visible = byTag(bySource(filter === "pending" ? upcoming : filter === "done" ? doneList : all));
-  const expiredVisible = filter === "done" ? [] : byTag(bySource(expired));
+  /**
+   * 「已截止」单独分组只在「待交」视图下有意义：
+   * filter==="all" 时 visible 取的就是 all，已经包含这些条目，再收一遍会重复渲染。
+   */
+  const expiredVisible = filter === "pending" ? byTag(bySource(expired)) : [];
 
   async function toggle(item: UnifiedDeadline) {
     if (item.editable) {

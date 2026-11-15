@@ -17,7 +17,7 @@
  *   放在云库反而多一处私人数据可读面。
  */
 
-import type { Checkin, CheckinInput, Ddl, DdlInput, DdlStatus } from "./types";
+import type { Checkin, Ddl, DdlInput, DdlStatus } from "./types";
 
 // ---------- 课表 ----------
 
@@ -91,6 +91,24 @@ function isBrowser() {
   return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
 }
 
+/**
+ * 本机数据变更时广播的事件名。
+ *
+ * 为什么不能只靠 `storage` 事件：`storage` 只在**别的标签页**写入时触发，
+ * 当前页自己写 localStorage 是收不到的。
+ * 于是「登录时自动拉畅课作业」写完 ddls，已经开着的 DDL 页完全不知道，
+ * 用户看到的就是「登录成功了但作业还是没有」—— 必须手动刷新才出现。
+ *
+ * 所以凡是写本机数据的地方都调一次 `notifyLocalChange()`，
+ * 各面板监听它（并且继续监听 storage 以覆盖多标签页）。
+ */
+export const LOCAL_CHANGE_EVENT = "szu-local-change";
+
+export function notifyLocalChange() {
+  if (!isBrowser()) return;
+  window.dispatchEvent(new Event(LOCAL_CHANGE_EVENT));
+}
+
 // ---------- 课表读写 ----------
 
 export function loadTimetable(): LocalTimetable | null {
@@ -109,11 +127,13 @@ export function loadTimetable(): LocalTimetable | null {
 export function saveTimetable(t: LocalTimetable) {
   if (!isBrowser()) return;
   window.localStorage.setItem(TKEY, JSON.stringify(t));
+  notifyLocalChange();
 }
 
 export function clearTimetable() {
   if (!isBrowser()) return;
   window.localStorage.removeItem(TKEY);
+  notifyLocalChange();
 }
 
 /** 导入统计，用于给用户一句明确反馈（导入了什么、有多少、来自哪个文件） */
@@ -146,16 +166,73 @@ export function loadPersonal(): LocalPersonal | null {
 export function savePersonal(p: LocalPersonal) {
   if (!isBrowser()) return;
   window.localStorage.setItem(PKEY, JSON.stringify(p));
+  notifyLocalChange();
 }
 
 export function clearPersonal() {
   if (!isBrowser()) return;
   window.localStorage.removeItem(PKEY);
+  notifyLocalChange();
 }
 
 /** 同一条事在两次采集里可能重来一遍：按「日期+标题+类型」合并，后到的覆盖先到的 */
 function itemKey(e: PersonalItem) {
   return `${e.startAt.slice(0, 10)}|${e.kind}|${e.title}`;
+}
+
+// ---------- 个人画像（本机） ----------
+
+/**
+ * 画像（学院 / 专业 / 年级 / 本学期的课）同样不该放云端。
+ *
+ * 之前它存在云库 `profiles` 表里，配的是 `.maybeSingle()`——一句不带过滤条件的查询，
+ * 靠 RLS 兜底。实测那张表的 owner_id 恒为字符串 'anon'，匿名 key 既能读到别人的
+ * 学院年级，也能整行覆盖。公网一放出去，等于把每个人的画像摊开，还允许任何人改。
+ *
+ * 与 ddls 一样，这类「只关于我、换设备也不心疼」的数据放本机最省事也最安全。
+ */
+const PROFILE_KEY = "szu-calendar:profile:v1";
+
+export interface StoredProfile {
+  college?: string;
+  major?: string;
+  grade?: string;
+  level?: string;
+  courses: string[];
+  savedAt?: string;
+}
+
+export function loadProfile(): StoredProfile | null {
+  if (!isBrowser()) return null;
+  try {
+    const raw = window.localStorage.getItem(PROFILE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw) as StoredProfile;
+    if (!p || typeof p !== "object") return null;
+    return { ...p, courses: Array.isArray(p.courses) ? p.courses.filter((c) => typeof c === "string") : [] };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalProfile(p: StoredProfile) {
+  if (!isBrowser()) return;
+  window.localStorage.setItem(
+    PROFILE_KEY,
+    JSON.stringify({
+      college: p.college?.trim() || undefined,
+      major: p.major?.trim() || undefined,
+      grade: p.grade?.trim() || undefined,
+      level: p.level || undefined,
+      courses: Array.from(new Set((p.courses || []).map((c) => c.trim()).filter(Boolean))),
+      savedAt: new Date().toISOString(),
+    })
+  );
+}
+
+export function clearProfile() {
+  if (!isBrowser()) return;
+  window.localStorage.removeItem(PROFILE_KEY);
 }
 
 // ---------- 作业 / 截止日期（本机） ----------
@@ -187,6 +264,8 @@ export function loadDdls(): Ddl[] {
 function saveDdls(list: Ddl[]) {
   if (!isBrowser()) return;
   window.localStorage.setItem(DDL_KEY, JSON.stringify(list));
+  // 所有 ddls 写操作都走这里，广播一次就够
+  notifyLocalChange();
 }
 
 export function addDdl(input: DdlInput): Ddl {
@@ -243,11 +322,22 @@ export function importDdls(inputs: DdlInput[]) {
       continue;
     }
     const dup = list.find(
-      (d) => d.course === input.course.trim() && d.title === input.title.trim()
+      (d) =>
+        // url 里带 course_id + material_id，是最稳的主键。
+        // 只按 course+title 匹配时，畅课拿不到课程名会退化成「未匹配课程」，
+        // 下次拿到真名就变成两条同一作业。
+        (input.url && d.url && d.url.trim() === input.url.trim()) ||
+        (d.course === input.course.trim() && d.title === input.title.trim())
     );
     if (dup) {
       if (new Date(dup.dueAt).getTime() === due.getTime()) {
-        skipped++;
+        // 时间没变，但课程名可能从占位值变成了真名，跟着更新而不是新增
+        if (dup.course !== input.course.trim()) {
+          dup.course = input.course.trim();
+          updated++;
+        } else {
+          skipped++;
+        }
       } else {
         dup.dueAt = due.toISOString();
         if (input.url) dup.url = input.url.trim();
@@ -291,20 +381,7 @@ export function loadCheckins(): Checkin[] {
 function saveCheckins(list: Checkin[]) {
   if (!isBrowser()) return;
   window.localStorage.setItem(CHECKIN_KEY, JSON.stringify(list));
-}
-
-export function addCheckin(input: CheckinInput): Checkin {
-  const c: Checkin = {
-    id: uid("c"),
-    course: input.course.trim(),
-    teacher: input.teacher?.trim() || undefined,
-    occurredAt: new Date(input.occurredAt).toISOString(),
-    note: input.note?.trim() || undefined,
-    source: input.source || "manual",
-    createdAt: new Date().toISOString(),
-  };
-  saveCheckins([...loadCheckins(), c]);
-  return c;
+  notifyLocalChange();
 }
 
 export function removeCheckin(id: string): boolean {
@@ -327,6 +404,7 @@ export function removeCheckin(id: string): boolean {
 export interface MyEvent {
   id: string;
   kind: string;
+  source?: "paste-import";
   title: string;
   startAt: string;
   endAt?: string;
@@ -354,6 +432,7 @@ export function loadMyEvents(): MyEvent[] {
 function saveMyEvents(list: MyEvent[]) {
   if (!isBrowser()) return;
   window.localStorage.setItem(MYKEY, JSON.stringify(list));
+  notifyLocalChange();
 }
 
 export function addMyEvent(input: Omit<MyEvent, "id" | "createdAt">): MyEvent {
@@ -396,6 +475,7 @@ export function toggleDoneKey(key: string): string[] {
   else set.add(key);
   const next = [...set];
   window.localStorage.setItem(DONE_KEY, JSON.stringify(next));
+  notifyLocalChange();
   return next;
 }
 

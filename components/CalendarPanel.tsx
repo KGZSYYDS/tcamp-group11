@@ -1,756 +1,809 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { CalEvent, Checkin, Ddl, EventKind, Profile } from "@/lib/types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { motion, AnimatePresence } from "motion/react";
 import {
-  createEvent,
-  deleteEvent,
-  getProfile,
-  listEvents,
-} from "@/lib/data";
-import {
-  addMyEvent,
-  loadCheckins,
-  loadDdls,
-  loadMyEvents,
-  loadPersonal,
-  loadTimetable,
-  removeMyEvent,
-} from "@/lib/local-store";
+  AlignVerticalJustifyStart,
+  CalendarDays,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  Coffee,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
+import type { AgendaEvent } from "@/lib/agenda";
+import { dateKey } from "@/lib/agenda";
+import { scoreAgenda, isRelatedEvent, groupByDate, isFreshman, useAgenda } from "@/lib/useAgenda";
+import type { SzUser } from "@/lib/szu-types";
+import ClockFace, { EventRow } from "./calendar/ClockFace";
+import { MonthView } from "./calendar/MonthWeekView";
+import TimelineView from "./calendar/TimelineView";
+import EventDialog from "./calendar/EventDialog";
+import type { DialogState, EventFormData } from "./calendar/EventDialog";
+import { RippleButton } from "./calendar/ui/RippleButton";
+import Dock from "./calendar/ui/Dock";
+import "./calendar/ui/Dock.css";
+import { AnimatedBackground } from "./calendar/ui/AnimatedBackground";
+import { SlidingNumber } from "./calendar/ui/SlidingNumber";
+import { TextMorph } from "./calendar/ui/TextMorph";
+import { useReducedMotion } from "./calendar/ui/useMotionPreference";
 
-type ItemKind = EventKind | "ddl" | "checkin";
+type ViewId = "clock" | "month" | "timeline";
 
-interface CalItem {
-  id: string;
-  kind: ItemKind;
-  title: string;
-  at: Date;
-  /** 时间段事件的结束日期；续日展示时标记 */
-  endAt?: Date;
-  continued?: boolean;
-  link?: string;
-  allDay: boolean;
-  detail?: string;
-  deletable: boolean;
-  scope: string;
-  /** 是否属于当前用户本人。personal 事件必须为 true 才展示，避免看到别人的个人数据 */
-  own: boolean;
-  college?: string;
-  grade?: string;
-}
+const VIEWS: { id: ViewId; label: string; icon: typeof Clock3 }[] = [
+  { id: "clock", label: "时钟", icon: Clock3 },
+  { id: "month", label: "月历", icon: CalendarDays },
+  { id: "timeline", label: "时间轴", icon: AlignVerticalJustifyStart },
+];
 
-const KIND_META: Record<ItemKind, { label: string; chip: string; badge: string }> = {
-  exam: { label: "考试", chip: "bg-red-500", badge: "bg-red-50 text-red-600" },
-  ddl: { label: "DDL", chip: "bg-amber-500", badge: "bg-amber-50 text-amber-600" },
-  checkin: { label: "签到", chip: "bg-indigo-500", badge: "bg-indigo-50 text-indigo-600" },
-  pe: { label: "体测", chip: "bg-emerald-500", badge: "bg-emerald-50 text-emerald-600" },
-  activity: { label: "活动", chip: "bg-violet-500", badge: "bg-violet-50 text-violet-600" },
-  meeting: { label: "会议", chip: "bg-cyan-600", badge: "bg-cyan-50 text-cyan-700" },
-  deadline: { label: "截止", chip: "bg-orange-500", badge: "bg-orange-50 text-orange-600" },
-  other: { label: "其他", chip: "bg-gray-400", badge: "bg-gray-100 text-gray-500" },
+/**
+ * 筛选维度。
+ *
+ * 两条正交的轴，不要混在一起：
+ *
+ * ① **内容类型**（这条值不值得占用注意力）
+ *    公文通一天能进 50 条，绝大多数是答辩公告、名单公示、会议新闻、学术讲座。
+ *    它们确实「发给全校」，但对学生没有可执行的动作 —— 这些默认不显示。
+ *    只有「能办事」的默认显示：教务（选课/停课/考试，错过要出事）、
+ *    领航讲座学分、奖助申请、实习竞赛招募。
+ *
+ *    例外是「有人需要有人不需要」的那几类（讲座、公示、事务）：
+ *    它们不属于噪音，只是不该默认占位 —— 单独成类、默认关闭，
+ *    用户要的时候一键打开，而不是每次刷新都重新关一遍。
+ *
+ * ② **受众匹配**（这条是不是给我的）
+ *    由「仅看相关」承担，看画像里的学院与培养层次，见 lib/relevance.mjs。
+ *    以前把这一条当成唯一标准，所以 45 条噪音全都「相关」。
+ *
+ * 默认原则：宁可少显示。用户需要时会自己把某一类打开，
+ * 而不是让用户每天先筛掉 40 条才看见作业。
+ */
+type Bucket =
+  | "course"
+  | "homework"
+  | "academic"
+  | "personal"
+  | "linghang"
+  | "aid"
+  | "opportunity"
+  | "lecture"
+  | "publicity"
+  | "admin"
+  | "misc"
+  | "imported";
+
+const BUCKET_META: Record<Bucket, { name: string; color: string; dark: string; bg: string }> = {
+  course: { name: "课程", color: "var(--course)", dark: "var(--course-ink)", bg: "var(--course-bg)" },
+  homework: { name: "作业", color: "var(--ddl)", dark: "var(--ddl-ink)", bg: "var(--ddl-bg)" },
+  academic: {
+    name: "教务",
+    color: "var(--notice)",
+    dark: "#6b4a9e",
+    bg: "#f1ebfa",
+  },
+  personal: {
+    name: "我的",
+    color: "var(--personal)",
+    dark: "var(--personal-ink)",
+    bg: "var(--personal-bg)",
+  },
+  linghang: {
+    name: "领航讲座",
+    color: "var(--notice)",
+    dark: "#2f7d5d",
+    bg: "#e9f6ef",
+  },
+  aid: {
+    name: "奖助",
+    color: "var(--notice)",
+    dark: "#a2601f",
+    bg: "#fdf3e3",
+  },
+  opportunity: {
+    name: "机会",
+    color: "var(--notice)",
+    dark: "#2f5f9e",
+    bg: "#eaf1fb",
+  },
+  lecture: {
+    name: "讲座",
+    color: "var(--notice)",
+    dark: "var(--notice-ink)",
+    bg: "var(--notice-bg)",
+  },
+  publicity: {
+    name: "公示",
+    color: "var(--notice)",
+    dark: "var(--other-ink)",
+    bg: "var(--other-bg)",
+  },
+  admin: {
+    name: "事务",
+    color: "var(--notice)",
+    dark: "#5c6478",
+    bg: "#eef0f4",
+  },
+  misc: {
+    name: "其他",
+    color: "var(--notice)",
+    dark: "#6b7280",
+    bg: "#f1f2f5",
+  },
+  imported: { name: "导入", color: "var(--imported)", dark: "var(--imported-ink)", bg: "var(--imported-bg)" },
 };
 
-const SCOPE_LABEL: Record<string, string> = {
-  personal: "仅自己",
-  school: "全校",
-  college: "学院",
-  grade: "年级",
-  undergraduate: "本科生",
-  postgraduate: "硕士生",
-  doctoral: "博士生",
-};
+/**
+ * 按钮顺序 = 重要程度。默认开着的排前面。
+ * 后面四类（讲座/公示/事务/其他）是「需要时才打开」的抽屉。
+ */
+const BUCKETS: Bucket[] = [
+  "course",
+  "homework",
+  "academic",
+  "personal",
+  "linghang",
+  "aid",
+  "opportunity",
+  "lecture",
+  "publicity",
+  "admin",
+  "misc",
+  "imported",
+];
 
-const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
+/** 不管画像是谁都默认打开：课程、作业、教务、自己的日程 */
+const ALWAYS_ON: Bucket[] = ["course", "homework", "academic", "personal", "imported"];
 
-function dateKey(d: Date) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+/**
+ * 按画像算默认打开哪些。
+ *
+ * 领航讲座是本科新生的学分要求，大二之后大部分人已经刷够，
+ * 所以只有大一默认打开，其他人需要自己开。
+ */
+function defaultBuckets(freshman: boolean): Bucket[] {
+  const on: Bucket[] = [...ALWAYS_ON];
+  if (freshman) on.push("linghang");
+  on.push("aid", "opportunity");
+  return on;
 }
 
-function todayInput() {
-  return dateKey(new Date());
+/** 视图事件 → 筛选桶：先看是不是本机数据，再看通知的内容类型 */
+function bucketOf(event: AgendaEvent): Bucket {
+  if (event.visual === "imported") return "imported";
+  if (event.visual === "course") return "course";
+  if (event.visual === "ddl") return "homework";
+  if (event.visual === "personal") return "personal";
+
+  // 公共通知按内容类型分。没判出来的一律进 misc（默认关），
+  // 不能默认塞进「课程」这种高优先级桶里蹭曝光。
+  const kind = event.noticeKind;
+  if (kind === "linghang" || kind === "aid" || kind === "opportunity" || kind === "academic" ||
+      kind === "lecture" || kind === "publicity" || kind === "admin") {
+    return kind;
+  }
+  return "misc";
 }
 
-/** 公共事件的最近入库时间，形如 11-09 15:33 */
-function formatUpdatedAt(d: Date) {
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${hh}:${mm}`;
+const HIDDEN_KEY = "szu-cal-hidden";
+/**
+ * 分类偏好的存储版本。
+ *
+ * 每次改动「有哪些分类」都要升版本：老版本存的是旧分类集合，
+ * 里面没有新加的类（比如教务），沿用会让老用户永远看不到它。
+ * 升版本 = 丢掉旧偏好、按新规则重算一次默认值，代价只是用户重新挑一次。
+ */
+const BUCKETS_KEY = "szu-cal-buckets:v3";
+
+function personalEventKey(event: AgendaEvent) {
+  return event.preferenceKey || event.id;
 }
 
-export default function CalendarPanel({ currentUserId }: { currentUserId: string }) {
-  const [items, setItems] = useState<CalItem[]>([]);
-  const [profile, setProfile] = useState<Profile | null>(null);
+function addDays(date: Date, n: number) {
+  const result = new Date(date);
+  result.setDate(result.getDate() + n);
+  return result;
+}
+
+function startOfToday() {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export default function CalendarPanel({ session }: { session: SzUser | null }) {
+  const { events, profile, loaded, error, refresh, createAgendaEvent, removeAgendaEvent } =
+    useAgenda(session);
+
+  const [view, setView] = useState<ViewId>("month");
+  const [quickSwitch, setQuickSwitch] = useState(false);
+  const [selected, setSelected] = useState<Date>(startOfToday);
+  /**
+   * 先按「什么都没打开」渲染，等画像到了再套默认值。
+   *
+   * 为什么不直接 useState(defaultBuckets(false))：profile 是异步来的，
+   * 用初值会先闪一版「领航讲座关着」，大一用户看到的就是错的。
+   * 而空数组只是一瞬间的加载态，不会误导。
+   */
+  const [enabled, setEnabled] = useState<Bucket[]>([]);
   const [onlyRelated, setOnlyRelated] = useState(true);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterDialog = useRef<HTMLDialogElement>(null);
   const [hiddenIds, setHiddenIds] = useState<string[]>([]);
-  /** 云库公共事件最后一次入库的时间；全部为空时不展示 */
-  const [cloudUpdatedAt, setCloudUpdatedAt] = useState<Date | null>(null);
+  const personalStorageKey = `szu-cal-personal:v1:${session?.studentId || "guest"}`;
+  const [personal, setPersonal] = useState<{ storageKey: string; ids: string[] }>({ storageKey: "", ids: [] });
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [toast, setToast] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState("");
+  /** Dock 折叠态：默认折叠为灰色带状条，点击/悬停/上滑展开 */
+  const [dockOpen, setDockOpen] = useState(false);
+  const dockHover = useRef<number>(0);
+  /** Dock 自动折叠计时器句柄 */
+  const dockHideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 已挂载过的视图集合，用于懒加载：首次进入才渲染，之后用 display 切换保留 */
+  const mountedViews = useRef<Set<ViewId>>(new Set(["month"]));
+  const reduced = useReducedMotion();
 
+  // 本地偏好放在挂载后读取，避免服务端渲染时访问 localStorage
   useEffect(() => {
-    try {
-      setHiddenIds(JSON.parse(localStorage.getItem("szu-cal-hidden") || "[]"));
-    } catch {
-      setHiddenIds([]);
-    }
+    setHiddenIds(readJson<string[]>(HIDDEN_KEY, []));
   }, []);
 
-  function hideItem(id: string) {
-    setHiddenIds((prev) => {
-      const next = [...prev, id];
-      localStorage.setItem("szu-cal-hidden", JSON.stringify(next));
+  useEffect(() => {
+    const reload = () => {
+      const stored = readJson<unknown>(personalStorageKey, []);
+      const ids = Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : [];
+      setPersonal({ storageKey: personalStorageKey, ids });
+    };
+    function sync(event: StorageEvent) {
+      if (event.key === personalStorageKey || event.key === null) reload();
+    }
+    reload();
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [personalStorageKey]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(""), 3000);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  /**
+   * 画像是谁，只需要一个布尔值来决定「领航讲座」开不开。
+   *
+   * 单独提出来做依赖：直接依赖 profile 对象会随课表/通知刷新而变身份，
+   * 导致下面的 effect 反复 setState。
+   */
+  const freshman = isFreshman(profile);
+
+  /**
+   * 画像到位后算默认值。
+   *
+   * 判断依据是「本地有没有存过用户自己挑的分类」：
+   * - 存过 → 一律以存下来的为准，绝不覆盖用户的选择；
+   * - 没存过 → 按当前画像重算，所以云端画像比首帧晚到也能纠正过来
+   *   （否则大一用户的「领航讲座」会一直是关的）。
+   */
+  useEffect(() => {
+    const saved = readJson<unknown>(BUCKETS_KEY, null);
+    if (Array.isArray(saved)) {
+      const known = saved.filter((id): id is Bucket => (BUCKETS as string[]).includes(id as string));
+      if (known.length) {
+        setEnabled(known);
+        return;
+      }
+    }
+    setEnabled(defaultBuckets(freshman));
+  }, [freshman, session?.studentId]);
+
+  const displayEvents = useMemo(() => {
+    if (personal.storageKey !== personalStorageKey || !personal.ids.length) return events;
+    const moved = new Set(personal.ids);
+    return events.map((event): AgendaEvent =>
+      event.visual === "notice" && moved.has(personalEventKey(event))
+        ? { ...event, visual: "personal", movedFromCampus: true }
+        : event
+    );
+  }, [events, personal, personalStorageKey]);
+
+  /**
+   * 打分后的全集。分类按钮要显示各类条数，所以单独留一层。
+   *
+   * 这里不做任何「隐藏」判断 —— 隐藏只发生在 filteredEvents。
+   * 否则按钮上的数字会变成 0，用户就不知道被藏了多少条。
+   */
+  const scoredEvents = useMemo(
+    () => scoreAgenda(displayEvents, profile, hiddenIds),
+    [displayEvents, profile, hiddenIds]
+  );
+
+  const filteredEvents = useMemo(
+    () => scoredEvents.filter((event) => enabled.includes(bucketOf(event))),
+    [scoredEvents, enabled]
+  );
+
+  /** 每类还剩多少条，直接摆在筛选按钮上——画像有没有生效，看数字就知道 */
+  const bucketCounts = useMemo(() => {
+    const counts = new Map<Bucket, number>();
+    for (const event of scoredEvents) {
+      const bucket = bucketOf(event);
+      counts.set(bucket, (counts.get(bucket) || 0) + 1);
+    }
+    return counts;
+  }, [scoredEvents]);
+
+  const relatedEvents = useMemo(() => filteredEvents.filter(isRelatedEvent), [filteredEvents]);
+  const unrelatedCount = filteredEvents.length - relatedEvents.length;
+  const visibleEvents = onlyRelated ? relatedEvents : filteredEvents;
+  const hasImported = scoredEvents.some((event) => event.visual === "imported");
+
+  /**
+   * 勾选/取消某一类。
+   *
+   * 顺手做成「至少留一个」：全关掉会看到空白页，用户以为坏了。
+   */
+  function toggleBucket(id: Bucket) {
+    setEnabled((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      if (!next.length) return prev;
+      try {
+        localStorage.setItem(BUCKETS_KEY, JSON.stringify(next));
+      } catch {
+        /* 存不了就只影响这次，不打断操作 */
+      }
       return next;
     });
   }
 
+  const byDay = useMemo(() => groupByDate(visibleEvents), [visibleEvents]);
+  const eventsFor = useMemo(
+    () => (date: Date) => byDay.get(dateKey(date)) || [],
+    [byDay]
+  );
+
+  const todayEvents = eventsFor(selected);
+  const monday = addDays(selected, -((selected.getDay() + 6) % 7));
+
+  // 全部事件（不受筛选影响）中的今日待办数，用于顶部提示
+  const allTodayCount = useMemo(
+    () => events.filter((event) => event.date === dateKey(selected)).length,
+    [events, selected]
+  );
+
+  function switchView(id: ViewId, instant = false) {
+    setQuickSwitch(instant);
+    mountedViews.current.add(id);
+    setView(id);
+  }
+
+  function open(next: DialogState) {
+    setFormError("");
+    setDialog(next);
+  }
+
+  function navigate(delta: number) {
+    if (view === "month") {
+      setSelected(new Date(selected.getFullYear(), selected.getMonth() + delta, 1));
+      return;
+    }
+    setSelected(addDays(selected, delta * 1));
+  }
+
+  function togglePersonal(event: AgendaEvent) {
+    if (event.visual !== "notice" && !event.movedFromCampus) return;
+    const key = personalEventKey(event);
+    const current = personal.storageKey === personalStorageKey ? personal.ids : [];
+    const restore = event.movedFromCampus;
+    const ids = restore ? current.filter((id) => id !== key) : Array.from(new Set([...current, key]));
+    try {
+      localStorage.setItem(personalStorageKey, JSON.stringify(ids));
+    } catch {
+      setToast("暂时无法保存分类，请检查浏览器存储");
+      return;
+    }
+    setPersonal({ storageKey: personalStorageKey, ids });
+    setToast(restore ? "已恢复到校园" : "已移入个人");
+  }
+
+  function hideEvent(event: AgendaEvent) {
+    setHiddenIds((prev) => {
+      const next = [...prev, event.id];
+      localStorage.setItem(HIDDEN_KEY, JSON.stringify(next));
+      return next;
+    });
+    setToast("已隐藏，可在筛选项右侧恢复");
+  }
+
   function unhideAll() {
     setHiddenIds([]);
-    localStorage.setItem("szu-cal-hidden", "[]");
-  }
-  const [loaded, setLoaded] = useState(false);
-  const [errorMsg, setErrorMsg] = useState("");
-  const [cursor, setCursor] = useState(() => {
-    const d = new Date();
-    return new Date(d.getFullYear(), d.getMonth(), 1);
-  });
-  const [selected, setSelected] = useState(todayInput());
-  const [showForm, setShowForm] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [form, setForm] = useState({
-    kind: "exam" as EventKind,
-    title: "",
-    date: todayInput(),
-    endDate: "",
-    link: "",
-    allDay: false,
-    time: "09:00",
-    course: "",
-    location: "",
-    note: "",
-    scope: "personal",
-    college: "",
-    grade: "",
-  });
-
-  const refresh = useCallback(async () => {
-    let cloudFailed = false;
-    try {
-      // 云库只剩公共事件；作业、签到、课表、自建事件全在本机，直接同步读。
-      // 云端失败不该让本机那几份也看不见，所以分开处理。
-      const events = await listEvents().catch(() => {
-        cloudFailed = true;
-        return [] as CalEvent[];
-      });
-
-      // 新鲜度只看公共事件：created_at 是入库时间，取最新的一条
-      const latest = events.reduce((max, e) => {
-        const t = e.createdAt ? Date.parse(e.createdAt) : 0;
-        return t > max ? t : max;
-      }, 0);
-      setCloudUpdatedAt(latest ? new Date(latest) : null);
-      const ddls = loadDdls();
-      const checkins = loadCheckins();
-      const p = await getProfile().catch(() => null);
-      setProfile(p);
-
-      // 课表来自本机导入，不在 events 表里。它天然属于「当前这个人」——
-      // 谁的浏览器里有这个文件，就是谁的课表，不需要任何归属标记或认领。
-      const tt = loadTimetable();
-      const timetableItems: CalItem[] = (tt?.events || []).map((e, i) => ({
-        id: `tt-${tt?.term || "x"}-${i}`,
-        kind: "other" as ItemKind,
-        title: e.title,
-        at: new Date(e.startAt),
-        endAt: e.endAt ? new Date(e.endAt) : undefined,
-        allDay: Boolean(e.allDay),
-        detail: [e.location, e.teacher].filter(Boolean).join(" · "),
-        deletable: false,
-        scope: "personal",
-        own: true,
-      }));
-
-      // 群聊里排出来的会议/截止也走本机文件（personal-*.json → localStorage），
-      // 不上云的原因和课表一样：谁导入的算谁的。
-      const pt = loadPersonal();
-      const personalItems: CalItem[] = (pt?.events || []).map((e, i) => ({
-        id: `pp-${i}-${e.startAt}`,
-        kind: (e.kind === "deadline" ? "deadline" : "meeting") as ItemKind,
-        title: e.title,
-        at: new Date(e.startAt),
-        endAt: e.endAt ? new Date(e.endAt) : undefined,
-        allDay: Boolean(e.allDay),
-        detail: e.note || e.location || "",
-        deletable: false,
-        scope: "personal",
-        own: true,
-      }));
-
-      // 手动新建的「仅自己」事件：同样只在本机（见 local-store.ts 的 MyEvent 注释）
-      const myItems: CalItem[] = loadMyEvents().map((e) => ({
-        id: `my-${e.id}`,
-        kind: (e.kind || "other") as ItemKind,
-        title: e.title,
-        at: new Date(e.startAt),
-        endAt: e.endAt ? new Date(e.endAt) : undefined,
-        link: e.link,
-        allDay: Boolean(e.allDay),
-        detail: [e.course, e.location, e.note].filter(Boolean).join(" · "),
-        deletable: true,
-        scope: "personal",
-        own: true,
-      }));
-
-      const merged: CalItem[] = [
-        ...events.map((e: CalEvent) => ({
-          id: e.id,
-          kind: e.kind as ItemKind,
-          title: e.title,
-          at: new Date(e.startAt),
-          endAt: e.endAt ? new Date(e.endAt) : undefined,
-          link: e.link,
-          allDay: e.allDay,
-          detail: [e.course, e.location, e.note].filter(Boolean).join(" · "),
-          deletable: e.scope === "personal" || e.ownerId === currentUserId,
-          scope: e.scope,
-          // 云库里残留的 personal 行（旧版课表）ownerId 是 "anon"，与登录用户对不上，
-          // 一律不展示。课表本身已经改走本机文件，这里只是兜住历史数据。
-          own: Boolean(currentUserId) && e.ownerId === currentUserId,
-          college: e.college,
-          grade: e.grade,
-        })),
-        ...ddls.map((d: Ddl) => ({
-          id: d.id,
-          kind: "ddl" as ItemKind,
-          title: `${d.course} · ${d.title}${d.status === "done" ? "（已完成）" : ""}`,
-          at: new Date(d.dueAt),
-          allDay: false,
-          detail: d.note,
-          deletable: false,
-          scope: "personal",
-          own: true,
-        })),
-        ...checkins.map((c: Checkin) => ({
-          id: c.id,
-          kind: "checkin" as ItemKind,
-          title: `${c.course}${c.teacher ? ` · ${c.teacher}` : ""} 签到`,
-          at: new Date(c.occurredAt),
-          allDay: false,
-          detail: c.note,
-          deletable: false,
-          scope: "personal",
-          own: true,
-        })),
-        ...personalItems,
-        ...myItems,
-        ...timetableItems,
-      ];
-      setItems(merged);
-      setErrorMsg(cloudFailed ? "公共事件加载失败，本机数据不受影响" : "");
-    } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : "数据加载失败");
-    }
-    setLoaded(true);
-  }, [currentUserId]);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  /** 相关性过滤：公共事件按画像匹配；个人事件只展示本人的 */
-  const visibleItems = useMemo(() => {
-    const userLevel = profile?.level || "undergraduate";
-    return items.filter((item) => {
-      if (hiddenIds.includes(item.id)) return false;
-      // 个人数据先校验归属：不是本人的一律不展示（含采集器写入的他人课表）
-      if (item.scope === "personal") return item.own;
-      if (item.scope === "school") return true;
-      if (!onlyRelated) return true;
-      if (item.scope === "college") {
-        return Boolean(profile?.college && item.college === profile.college);
-      }
-      if (item.scope === "grade") {
-        return Boolean(profile?.grade && item.grade === profile.grade);
-      }
-      if (item.scope === "undergraduate") return userLevel === "undergraduate";
-      if (item.scope === "postgraduate") return userLevel === "postgraduate";
-      if (item.scope === "doctoral") return userLevel === "doctoral";
-      return true;
-    });
-  }, [items, onlyRelated, profile, hiddenIds]);
-
-  const byDay = useMemo(() => {
-    const map = new Map<string, CalItem[]>();
-    for (const item of visibleItems) {
-      // 时间段事件展开到范围内每一天（最多 32 天，防异常数据）
-      const days: { key: string; continued: boolean }[] = [];
-      if (item.endAt && item.endAt.getTime() > item.at.getTime()) {
-        const start = new Date(item.at.getFullYear(), item.at.getMonth(), item.at.getDate());
-        const end = new Date(item.endAt.getFullYear(), item.endAt.getMonth(), item.endAt.getDate());
-        let i = 0;
-        for (const d = new Date(start); d <= end && i < 32; d.setDate(d.getDate() + 1), i++) {
-          days.push({ key: dateKey(d), continued: i > 0 });
-        }
-      } else {
-        days.push({ key: dateKey(item.at), continued: false });
-      }
-      for (const day of days) {
-        const list = map.get(day.key) || [];
-        list.push(day.continued ? { ...item, continued: true } : item);
-        map.set(day.key, list);
-      }
-    }
-    for (const list of map.values()) {
-      list.sort((a, b) => Number(a.allDay) - Number(b.allDay) || a.at.getTime() - b.at.getTime());
-    }
-    return map;
-  }, [visibleItems]);
-
-  const cells = useMemo(() => {
-    const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
-    const offset = (first.getDay() + 6) % 7;
-    const start = new Date(first);
-    start.setDate(start.getDate() - offset);
-    return Array.from({ length: 42 }, (_, i) => {
-      const d = new Date(start);
-      d.setDate(d.getDate() + i);
-      return { date: d, key: dateKey(d), inMonth: d.getMonth() === cursor.getMonth() };
-    });
-  }, [cursor]);
-
-  const today = todayInput();
-  const selectedItems = byDay.get(selected) || [];
-  const profileIncomplete = onlyRelated && (!profile?.college || !profile?.grade);
-
-  function shiftMonth(delta: number) {
-    setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + delta, 1));
+    localStorage.setItem(HIDDEN_KEY, "[]");
+    setToast("已恢复全部隐藏的日程");
   }
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!form.title.trim() || !form.date) return;
-    if (form.scope === "college" && !form.college.trim()) {
-      alert("请选择或填写学院名称");
-      return;
-    }
-    if (form.scope === "grade" && !form.grade.trim()) {
-      alert("请选择或填写年级");
-      return;
-    }
+  async function handleSave(data: EventFormData) {
     setSubmitting(true);
-    const startAt = form.allDay
-      ? `${form.date}T00:00:00`
-      : `${form.date}T${form.time || "09:00"}:00`;
+    setFormError("");
     try {
-      const payload = {
-        kind: form.kind,
-        title: form.title,
-        startAt: new Date(startAt).toISOString(),
-        endAt: form.endDate
-          ? new Date(`${form.endDate}T23:59:00`).toISOString()
-          : undefined,
-        link: form.link || undefined,
-        allDay: form.allDay,
-        course: form.course || undefined,
-        location: form.location || undefined,
-        note: form.note || undefined,
-        scope: form.scope,
-        college: form.scope === "college" ? form.college : undefined,
-        grade: form.scope === "grade" ? form.grade : undefined,
-      };
-      // 仅自己 → 本机；全校/学院/年级 → 云库（那本来就是发给大家看的）
-      if (form.scope === "personal") {
-        addMyEvent({
-          kind: payload.kind,
-          title: payload.title.trim(),
-          startAt: payload.startAt,
-          endAt: payload.endAt,
-          link: payload.link,
-          allDay: payload.allDay,
-          course: payload.course,
-          location: payload.location,
-          note: payload.note,
-        });
-      } else {
-        await createEvent(payload);
-      }
-      setForm({ ...form, title: "", course: "", location: "", note: "", scope: "personal" });
-      setShowForm(false);
-      setSelected(form.date);
-      await refresh();
-    } catch (err) {
-      alert(err instanceof Error ? err.message : "保存失败");
+      await createAgendaEvent({
+        kind: data.kind,
+        title: data.title.trim(),
+        date: data.date,
+        start: data.start,
+        end: data.end,
+        location: data.location.trim() || undefined,
+        note: data.note.trim() || undefined,
+        course: data.course.trim() || undefined,
+        scope: data.scope,
+      });
+      setSelected(new Date(`${data.date}T00:00:00`));
+      setDialog(null);
+      setToast("日程已保存");
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : "保存失败");
     }
     setSubmitting(false);
   }
 
-  async function remove(id: string) {
+  async function handleDelete(event: AgendaEvent) {
     try {
-      // my- 前缀是本机自建事件，删本地；其余仍走云库（学院/年级等公共事件）
-      if (id.startsWith("my-")) {
-        removeMyEvent(id.slice(3));
-        setItems((prev) => prev.filter((i) => i.id !== id));
-        return;
-      }
-      await deleteEvent(id);
-      setItems((prev) => prev.filter((i) => i.id !== id));
+      await removeAgendaEvent(event);
+      setDialog(null);
+      setToast("已删除这条日程");
     } catch (e) {
-      alert(e instanceof Error ? e.message : "删除失败");
+      setToast(e instanceof Error ? e.message : "删除失败");
     }
   }
 
-  /** 本机还没导入任何个人数据时提示一次（课表/待办都不再进云库，所以没有「待认领」这回事） */
-  const hasLocalData = useMemo(() => {
-    if (typeof window === "undefined") return true;
-    return Boolean(loadTimetable() || loadPersonal());
-  }, [items]);
+  function searchEvents(query: string) {
+    const keyword = query.trim().toLowerCase();
+    if (!keyword) return [];
+    return visibleEvents.filter((event) =>
+      `${event.title} ${event.location} ${event.course || ""}`.toLowerCase().includes(keyword)
+    );
+  }
+
+  // 键盘 1—3 切视图，/ 打开搜索
+  const dialogOpen = Boolean(dialog) || filterOpen;
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      if (dialogOpen || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (target?.matches("input,textarea,select")) return;
+      const index = ["1", "2", "3"].indexOf(e.key);
+      if (index >= 0) switchView(VIEWS[index].id, true);
+      if (e.key === "/") {
+        e.preventDefault();
+        open({ kind: "search" });
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialogOpen]);
+
+  const dateLabel =
+    view === "month"
+      ? `${selected.getMonth() + 1}月`
+      : `${selected.getMonth() + 1}月${selected.getDate()}日`;
 
   return (
-    <div>
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => shiftMonth(-1)}
-            className="rounded-lg bg-white px-3 py-1.5 text-sm text-gray-600 shadow-sm hover:bg-gray-50"
-          >
-            ←
+    <div className="calendar-app" data-view={view}>
+      <div className="date-controls">
+        <div className="date-navigation">
+          <button type="button" className="icon-button" aria-label="上一时段" onClick={() => navigate(-1)}>
+            <ChevronLeft size={18} />
           </button>
-          <h2 className="min-w-28 text-center text-lg font-bold">
-            {cursor.getFullYear()} 年 {cursor.getMonth() + 1} 月
-          </h2>
-          <button
-            onClick={() => shiftMonth(1)}
-            className="rounded-lg bg-white px-3 py-1.5 text-sm text-gray-600 shadow-sm hover:bg-gray-50"
-          >
-            →
+          <h2>{dateLabel}</h2>
+          <button type="button" className="icon-button" aria-label="下一时段" onClick={() => navigate(1)}>
+            <ChevronRight size={18} />
           </button>
-          <button
-            onClick={() => {
-              const d = new Date();
-              setCursor(new Date(d.getFullYear(), d.getMonth(), 1));
-              setSelected(todayInput());
-            }}
-            className="rounded-lg bg-white px-3 py-1.5 text-sm text-indigo-600 shadow-sm hover:bg-gray-50"
-          >
+          <button type="button" className="today-button" onClick={() => setSelected(startOfToday())}>
             今天
           </button>
-        </div>
-        <div className="flex items-center gap-3">
-          {cloudUpdatedAt && (
-            <span
-              className="text-xs text-gray-400"
-              title="公共事件最近一次入库的时间，本机数据实时更新"
-            >
-              数据更新于 {formatUpdatedAt(cloudUpdatedAt)}
-            </span>
-          )}
-          <label className="flex items-center gap-1.5 text-sm text-gray-600">
-            <input
-              type="checkbox"
-              checked={onlyRelated}
-              onChange={(e) => setOnlyRelated(e.target.checked)}
-            />
-            只看与我相关
-          </label>
-          {hiddenIds.length > 0 && (
-            <button
-              onClick={unhideAll}
-              className="text-xs text-amber-600 hover:underline"
-            >
-              已隐藏 {hiddenIds.length} 条 · 恢复
-            </button>
-          )}
-          <button
-            onClick={() => setShowForm((v) => !v)}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+          <button type="button" className="icon-button nav-action" aria-label="搜索日程" onClick={() => open({ kind: "search" })}>
+            <Search size={18} />
+          </button>
+          <RippleButton
+            type="button"
+            className="icon-button nav-action add-quick"
+            aria-label="新建日程"
+            onClick={() => open({ kind: "add" })}
           >
-            {showForm ? "收起" : "+ 添加事件"}
+            <Plus size={18} />
+          </RippleButton>
+          <button
+            type="button"
+            className="calendar-filter-trigger"
+            aria-label="筛选"
+            aria-haspopup="dialog"
+            aria-expanded={filterOpen}
+            aria-controls="calendar-filter-panel"
+            onClick={() => {
+              filterDialog.current?.showModal();
+              setFilterOpen(true);
+            }}
+          >
+            <SlidersHorizontal size={16} aria-hidden="true" />
+            <span>筛选</span>
           </button>
         </div>
       </div>
 
-      {profileIncomplete && (
-        <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
-          到「我的」Tab 完善学院和年级后，学院 / 年级公共事件才能精确匹配；未匹配的事件当前被隐藏。
-        </p>
-      )}
-
-      {!hasLocalData && (
-        <p className="mb-3 rounded-lg bg-indigo-50 px-3 py-2 text-xs text-indigo-700">
-          还没导入个人数据。课表和群聊待办只存在你自己的浏览器里，不上传云端 —— 到「我的」Tab
-          导入脚本生成的 timetable-*.json / meetings-*.json 后，上课和开会时间就会出现在这张月历上。
-        </p>
-      )}
-
-      {showForm && (
-        <form onSubmit={submit} className="mb-6 rounded-xl bg-white p-5 shadow-sm">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">类型</span>
-              <select
-                value={form.kind}
-                onChange={(e) => setForm({ ...form, kind: e.target.value as EventKind })}
-                className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 outline-none focus:border-indigo-400"
+      <dialog
+        ref={filterDialog}
+        id="calendar-filter-panel"
+        className="dialog calendar-filter-dialog"
+        aria-labelledby="calendar-filter-heading"
+        onClose={() => setFilterOpen(false)}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) event.currentTarget.close();
+        }}
+      >
+        <div className="calendar-filter-body">
+          <header>
+            <h2 id="calendar-filter-heading">筛选</h2>
+            <button type="button" className="icon-button" aria-label="关闭筛选" onClick={() => filterDialog.current?.close()}>
+              <X size={18} aria-hidden="true" />
+            </button>
+          </header>
+          <div className="calendar-filter-grid">
+            {BUCKETS.filter((id) => id !== "imported" || hasImported).map((id) => (
+              <button
+                key={id}
+                type="button"
+                className="calendar-filter-choice"
+                aria-pressed={enabled.includes(id)}
+                onClick={() => toggleBucket(id)}
               >
-                <option value="exam">考试</option>
-                <option value="pe">体测</option>
-                <option value="activity">活动</option>
-                <option value="meeting">会议</option>
-                <option value="deadline">截止</option>
-                <option value="other">其他</option>
-              </select>
-            </label>
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">标题 *</span>
-              <input
-                required
-                value={form.title}
-                onChange={(e) => setForm({ ...form, title: e.target.value })}
-                placeholder={form.kind === "exam" ? "如：线性代数期末考试" : form.kind === "pe" ? "如：1000 米体测" : "事件名称"}
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">日期 *</span>
-              <input
-                type="date"
-                required
-                value={form.date}
-                onChange={(e) => setForm({ ...form, date: e.target.value })}
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
-            <div className="flex items-end gap-3">
-              <label className="flex-1 text-sm">
-                <span className="mb-1 block text-gray-600">时间</span>
-                <input
-                  type="time"
-                  disabled={form.allDay}
-                  value={form.time}
-                  onChange={(e) => setForm({ ...form, time: e.target.value })}
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400 disabled:bg-gray-50 disabled:text-gray-400"
-                />
-              </label>
-              <label className="flex items-center gap-1.5 pb-2.5 text-sm text-gray-600">
-                <input
-                  type="checkbox"
-                  checked={form.allDay}
-                  onChange={(e) => setForm({ ...form, allDay: e.target.checked })}
-                />
-                全天
-              </label>
-            </div>
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">可见范围</span>
-              <select
-                value={form.scope}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    scope: e.target.value,
-                    college: form.college || profile?.college || "",
-                    grade: form.grade || profile?.grade || "",
-                  })
-                }
-                className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 outline-none focus:border-indigo-400"
-              >
-                <option value="personal">仅自己</option>
-                <option value="school">全校（所有登录用户）</option>
-                <option value="college">指定学院</option>
-                <option value="grade">指定年级</option>
-              </select>
-            </label>
-            {form.scope === "college" && (
-              <label className="text-sm">
-                <span className="mb-1 block text-gray-600">学院名称 *</span>
-                <input
-                  value={form.college}
-                  onChange={(e) => setForm({ ...form, college: e.target.value })}
-                  placeholder="如：计算机与软件学院"
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-                />
-              </label>
-            )}
-            {form.scope === "grade" && (
-              <label className="text-sm">
-                <span className="mb-1 block text-gray-600">年级 *</span>
-                <input
-                  value={form.grade}
-                  onChange={(e) => setForm({ ...form, grade: e.target.value })}
-                  placeholder="如：2026 级"
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-                />
-              </label>
-            )}
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">结束日期（时间段事件可选）</span>
-              <input
-                type="date"
-                value={form.endDate}
-                onChange={(e) => setForm({ ...form, endDate: e.target.value })}
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">预约 / 详情链接（可选）</span>
-              <input
-                type="url"
-                value={form.link}
-                onChange={(e) => setForm({ ...form, link: e.target.value })}
-                placeholder="https://..."
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">关联课程（可选）</span>
-              <input
-                value={form.course}
-                onChange={(e) => setForm({ ...form, course: e.target.value })}
-                placeholder="如：线性代数"
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
-            <label className="text-sm">
-              <span className="mb-1 block text-gray-600">地点（可选）</span>
-              <input
-                value={form.location}
-                onChange={(e) => setForm({ ...form, location: e.target.value })}
-                placeholder="如：田径场 / 考场教室"
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
-            <label className="text-sm sm:col-span-2">
-              <span className="mb-1 block text-gray-600">备注（可选）</span>
-              <input
-                value={form.note}
-                onChange={(e) => setForm({ ...form, note: e.target.value })}
-                placeholder="需要带什么、注意事项等"
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 outline-none focus:border-indigo-400"
-              />
-            </label>
+                <i style={{ background: BUCKET_META[id].dark }} aria-hidden="true">
+                  {enabled.includes(id) ? <Check size={11} strokeWidth={3} /> : null}
+                </i>
+                {BUCKET_META[id].name}
+                <span>{bucketCounts.get(id) || 0}</span>
+              </button>
+            ))}
           </div>
-          <button
-            type="submit"
-            disabled={submitting}
-            className="mt-4 rounded-lg bg-indigo-600 px-5 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-          >
-            保存
-          </button>
-        </form>
-      )}
-
-      {errorMsg && <p className="mb-3 text-sm text-red-500">{errorMsg}</p>}
-
-      <div className="overflow-hidden rounded-xl bg-white shadow-sm">
-        <div className="grid grid-cols-7 border-b border-gray-100 text-center text-xs text-gray-500">
-          {WEEKDAYS.map((w) => (
-            <div key={w} className="py-2">
-              {w}
-            </div>
-          ))}
+          <footer>
+            <button type="button" className="calendar-filter-choice" aria-pressed={onlyRelated} onClick={() => setOnlyRelated((value) => !value)}>
+              <SlidersHorizontal size={15} aria-hidden="true" />
+              仅看相关
+              {onlyRelated && unrelatedCount > 0 ? <span>{unrelatedCount}</span> : null}
+            </button>
+            {hiddenIds.length > 0 ? (
+              <button type="button" className="calendar-filter-choice" onClick={unhideAll}>
+                恢复已隐藏的 {hiddenIds.length} 条
+              </button>
+            ) : null}
+          </footer>
         </div>
-        <div className="grid grid-cols-7">
-          {cells.map((cell) => {
-            const dayItems = byDay.get(cell.key) || [];
-            const isSelected = cell.key === selected;
+      </dialog>
+
+      {view === "clock" ? (
+        <div className="week-ribbon">
+          {Array.from({ length: 7 }, (_, i) => {
+            const date = addDays(monday, i);
+            const active = dateKey(date) === dateKey(selected);
             return (
               <button
-                key={cell.key}
-                onClick={() => setSelected(cell.key)}
-                className={`min-h-20 border-b border-r border-gray-50 p-1.5 text-left align-top transition-colors sm:min-h-24 ${
-                  cell.inMonth ? "" : "bg-gray-50/60"
-                } ${isSelected ? "bg-indigo-50/60" : "hover:bg-gray-50"}`}
+                key={i}
+                type="button"
+                className={active ? "selected" : ""}
+                onClick={() => setSelected(date)}
+                aria-pressed={active}
               >
-                <span
-                  className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-xs ${
-                    cell.key === today
-                      ? "bg-indigo-600 font-bold text-white"
-                      : cell.inMonth
-                        ? "text-gray-700"
-                        : "text-gray-400"
-                  }`}
-                >
-                  {cell.date.getDate()}
-                </span>
-                <div className="mt-1 space-y-0.5">
-                  {dayItems.slice(0, 3).map((item) => (
-                    <div key={item.id + (item.continued ? "-c" : "")} className={item.continued ? "opacity-50" : ""}>
-                      <span className={`block truncate rounded px-1 py-0.5 text-[11px] leading-tight ${KIND_META[item.kind].badge}`}>
-                        {item.title}
-                      </span>
-                    </div>
-                  ))}
-                  {dayItems.length > 3 && (
-                    <div className="text-[11px] text-gray-400">+{dayItems.length - 3} 更多</div>
-                  )}
-                </div>
+                <span>周{"一二三四五六日"[i]}</span>
+                <strong>{date.getDate()}</strong>
+                <i className={eventsFor(date).length ? "has-events" : ""} />
+                {active ? (
+                  <motion.div
+                    className="day-highlight"
+                    layoutId="selected-day"
+                    transition={{ type: "spring", stiffness: 380, damping: 30 }}
+                  />
+                ) : null}
               </button>
             );
           })}
         </div>
+      ) : null}
+
+      {error ? (
+        <div className="cal-error" role="status">
+          <span>{error}</span>
+          <button type="button" onClick={() => void refresh()}>重试</button>
+        </div>
+      ) : null}
+      {!loaded ? <p className="cal-loading">正在加载云端日程…</p> : null}
+
+      {/* 懒加载：每个视图首次进入才挂载，已挂载的用 display 切换保留状态，切换瞬间完成不重新请求数据/不重放动画 */}
+      <div className="view-container" data-view={view}>
+        <div className="view-slot" hidden={view !== "clock"}>
+          {view === "clock" || mountedViews.current.has("clock") ? (
+            <div className="clock-bubble">
+              <ClockFace
+                instant={quickSwitch}
+                isActive={view === "clock"}
+                events={todayEvents}
+                selected={selected}
+                onSelect={(event) => open({ kind: "detail", event })}
+              />
+
+              <section className="agenda">
+                <div className="section-title">
+                  <h2>
+                    当天安排{" "}
+                    <span aria-label={`${todayEvents.length} 项日程`}>
+                      <SlidingNumber value={todayEvents.length} />
+                    </span>
+                  </h2>
+                  <button type="button" className="subtle" onClick={() => open({ kind: "add" })}>
+                    <Plus size={17} />
+                    添加
+                  </button>
+                </div>
+
+                <div className="agenda-list">
+                  {todayEvents.length ? (
+                    todayEvents.map((event) => (
+                      <EventRow
+                        key={event.id}
+                        event={event}
+                        onClick={() => open({ kind: "detail", event })}
+                      />
+                    ))
+                  ) : (
+                    <div className="empty">
+                      <Coffee />
+                      <h3>{loaded ? "这一天的留白，交给你" : "正在读取日程…"}</h3>
+                      <p>
+                        {loaded
+                          ? allTodayCount > 0
+                            ? "当前筛选下没有日程，试试打开更多类别。"
+                            : "添加一件想做的事，慢慢安排。"
+                          : "稍等片刻。"}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="view-slot" hidden={view !== "month"}>
+          {view === "month" || mountedViews.current.has("month") ? (
+            <MonthView
+              selected={selected}
+              eventsFor={eventsFor}
+              onTogglePersonal={togglePersonal}
+              onDate={setSelected}
+              onEvent={(event) => open({ kind: "detail", event })}
+              onOpenDay={() => switchView("clock")}
+            />
+          ) : null}
+        </div>
+
+        <div className="view-slot" hidden={view !== "timeline"}>
+          {view === "timeline" || mountedViews.current.has("timeline") ? (
+            <TimelineView
+              selected={selected}
+              eventsFor={eventsFor}
+              onEvent={(event) => open({ kind: "detail", event })}
+            />
+          ) : null}
+        </div>
       </div>
 
-      <section className="mt-4 rounded-xl bg-white p-4 shadow-sm">
-        <h3 className="mb-3 text-sm font-medium text-gray-600">
-          {selected === today ? "今天" : selected} 的事件（{selectedItems.length}）
-        </h3>
-        {!loaded && <p className="text-sm text-gray-400">加载中…</p>}
-        {loaded && selectedItems.length === 0 && (
-          <p className="text-sm text-gray-400">这一天没有事件，点右上角「+ 添加事件」安排上</p>
-        )}
-        <div className="space-y-2">
-          {selectedItems.map((item) => (
-            <div key={item.id} className="flex flex-wrap items-center gap-2 text-sm">
-              <span className={`rounded-md px-2 py-0.5 text-xs ${KIND_META[item.kind].badge}`}>
-                {KIND_META[item.kind].label}
-              </span>
-              <span className="text-gray-500">
-                {item.allDay
-                  ? "全天"
-                  : `${String(item.at.getHours()).padStart(2, "0")}:${String(item.at.getMinutes()).padStart(2, "0")}`}
-              </span>
-              <span className="font-medium">{item.title}</span>
-              {item.endAt && (
-                <span className="text-xs text-gray-400">
-                  至 {item.endAt.getMonth() + 1}月{item.endAt.getDate()}日
-                </span>
-              )}
-              {item.link && (
-                <a
-                  href={item.link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-xs text-indigo-600 hover:underline"
-                >
-                  去预约 / 详情 →
-                </a>
-              )}
-              {item.scope !== "personal" && (
-                <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] text-sky-600">
-                  {item.scope === "college" || item.scope === "grade"
-                    ? `${SCOPE_LABEL[item.scope]}·${item.college || item.grade}`
-                    : SCOPE_LABEL[item.scope]}
-                </span>
-              )}
-              {item.detail && <span className="text-xs text-gray-400">{item.detail}</span>}
-              <span className="ml-auto flex gap-2">
-                <button
-                  onClick={() => hideItem(item.id)}
-                  title="不感兴趣，不再显示"
-                  className="text-gray-400 hover:text-amber-600"
-                >
-                  隐藏
-                </button>
-                {item.deletable && (
-                  <button
-                    onClick={() => remove(item.id)}
-                    className="text-gray-400 hover:text-red-500"
-                  >
-                    删除
-                  </button>
-                )}
-              </span>
-            </div>
-          ))}
+      <footer className="page-footer">
+        <span>
+          <i />
+          {events.length} 条日程 · 数据云端同步
+        </span>
+        <span>深大日程 / 把在意的事，放进时间里</span>
+      </footer>
+
+      <div
+        className={`dock-area${dockOpen ? " is-open" : ""}`}
+        onMouseEnter={() => {
+          if (dockHideTimer.current) { clearTimeout(dockHideTimer.current); dockHideTimer.current = null; }
+          setDockOpen(true);
+        }}
+        onMouseLeave={() => {
+          // 离开后延迟自动折叠，给用户一点缓冲
+          dockHideTimer.current = setTimeout(() => setDockOpen(false), 1200);
+        }}
+        onClick={() => {
+          if (!dockOpen) setDockOpen(true);
+        }}
+        role="toolbar"
+        aria-label="视图切换"
+        aria-expanded={dockOpen}
+      >
+        <div className="dock-caption">
+          换个角度，看时间<span>1 — 3</span>
         </div>
-      </section>
+        <Dock
+          key={String(reduced)}
+          className="view-dock"
+          theme="light"
+          baseItemSize={66}
+          magnification={74}
+          distance={100}
+          panelHeight={90}
+          gap={12}
+          tiles={false}
+          showLabels={false}
+          items={VIEWS.map((item) => {
+            const Icon = item.icon;
+            return {
+              label: item.label,
+              active: view === item.id,
+              className: view === item.id ? "is-active" : "",
+              icon: (
+                <>
+                  <Icon size={26} aria-hidden="true" />
+                  <span className="dock-name">{item.label}</span>
+                </>
+              ),
+              onClick: () => {
+                switchView(item.id);
+                // 切换后延迟自动折叠
+                dockHideTimer.current = setTimeout(() => setDockOpen(false), 900);
+              },
+            };
+          })}
+        />
+      </div>
+
+      <button
+        type="button"
+        className="mobile-add"
+        aria-label="新建日程"
+        onClick={() => open({ kind: "add" })}
+      >
+        <Plus size={24} />
+      </button>
+
+      <EventDialog
+        state={dialog}
+        onClose={() => setDialog(null)}
+        onSave={handleSave}
+        onDelete={handleDelete}
+        search={searchEvents}
+        onSelect={(event) => open({ kind: "detail", event })}
+        submitting={submitting}
+        error={formError}
+      />
+
+      <AnimatePresence>
+        {toast ? (
+          <motion.div
+            className="toast"
+            role="status"
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
+          >
+            <Check size={17} />
+            {toast}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
     </div>
   );
 }
+
+export { TextMorph, AnimatedBackground };

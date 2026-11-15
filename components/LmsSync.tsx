@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { importDdls } from "@/lib/local-store";
+import { importDdls, LOCAL_CHANGE_EVENT } from "@/lib/local-store";
 
 /**
  * 畅课作业同步。
@@ -13,8 +13,9 @@ import { importDdls } from "@/lib/local-store";
  * 现在：在「DDL」页登录一次统一认证，服务端直连畅课的 /api/todos 把作业
  * 拉回来，写进本机 localStorage。密码用完即弃，缓存的只有畅课的 cookie。
  *
- * 只有跑在 localhost 时才能用：登录要在「你自己的机器」上完成，否则密码和
- * 会话会落到部署服务器上，那是别人的机器。
+ * 会话按浏览器分桶（data/users/<owner>/lms.json），所以公网部署也能用：
+ * 每个人拿到的是自己那份，不会看到别人的作业。密码仍然会经过部署方的服务器
+ * （服务端要替你去登畅课），这一点在表单里写明了。
  */
 
 interface Props {
@@ -43,10 +44,8 @@ export default function LmsSync({ onSynced }: Props) {
   const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [result, setResult] = useState<SyncResult | null>(null);
-
-  const isLocalHost =
-    typeof window !== "undefined" &&
-    /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/.test(window.location.hostname);
+  /** 免密码连接失败且明确要重新登录时，给出「去我的页」的指引而不是让对方干试 */
+  const [needRelogin, setNeedRelogin] = useState(false);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -61,8 +60,22 @@ export default function LmsSync({ onSynced }: Props) {
   }, []);
 
   useEffect(() => {
-    if (isLocalHost) void refreshStatus();
-  }, [isLocalHost, refreshStatus]);
+    void refreshStatus();
+    /**
+     * 本机数据变了，说明可能刚在别处（登录流程）连上了畅课。
+     *
+     * 只在挂载时查一次是不够的：用户常常先打开 DDL 页（当时还没连接），
+     * 再去「我的」页登录 —— 这里的状态会一直停在「未连接」，
+     * 而作业其实已经导进来了，卡片和列表对不上。
+     */
+    const onLocalChange = () => void refreshStatus();
+    window.addEventListener(LOCAL_CHANGE_EVENT, onLocalChange);
+    window.addEventListener("visibilitychange", onLocalChange);
+    return () => {
+      window.removeEventListener(LOCAL_CHANGE_EVENT, onLocalChange);
+      window.removeEventListener("visibilitychange", onLocalChange);
+    };
+  }, [refreshStatus]);
 
   /** 拉一次作业并写进本机 */
   const sync = useCallback(async () => {
@@ -105,16 +118,43 @@ export default function LmsSync({ onSynced }: Props) {
    * 会话还有效时，进页面自动同步一次。
    *
    * 之前必须手点「同步」，用户会以为没拉到（KG 就抱怨过"看不到畅课 DDL"）。
-   * 自动跑的条件很窄：localhost + 已登录 + 本次挂载没跑过。
+   * 自动跑的条件很窄：已登录 + 本次挂载没跑过。
    * 401 时不弹表单（保持"不主动索要密码"的口径），只把状态标成未连接。
    */
   const autoTried = useRef(false);
   useEffect(() => {
-    if (!isLocalHost || !status?.loggedIn) return;
+    if (!status?.loggedIn) return;
     if (autoTried.current) return;
     autoTried.current = true;
     void sync();
-  }, [isLocalHost, status?.loggedIn, sync]);
+  }, [status?.loggedIn, sync]);
+
+  /**
+   * 免密码连接：用刚才登录统一认证留下的票据直接换畅课的会话。
+   *
+   * 这是主路径 —— 用户刚输过学号密码，不该为了作业再输一遍。
+   */
+  async function bindBySso() {
+    setBusy(true);
+    setError("");
+    setMsg("");
+    setNeedRelogin(false);
+    try {
+      const r = await fetch("/api/lms/sso", { method: "POST" });
+      const j = await r.json();
+      if (!r.ok) {
+        if (j.needsRelogin) setNeedRelogin(true);
+        throw new Error(j.error || "连接失败");
+      }
+      setStatus({ loggedIn: true, ageDays: 0 });
+      setMsg("已连上畅课，正在拉作业…");
+      setBusy(false);
+      await sync();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "连接失败");
+      setBusy(false);
+    }
+  }
 
   /** 登录成功后直接同步一次，少点一次按钮 */
   async function login(e: React.FormEvent) {
@@ -156,20 +196,8 @@ export default function LmsSync({ onSynced }: Props) {
     setMsg("");
     setError("");
     setBusy(false);
-  }
-
-  // 线上环境不显示登录表单：密码不该经过别人的服务器
-  if (!isLocalHost) {
-    return (
-      <div className="mb-6 rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
-        <p className="text-sm font-medium text-gray-700">畅课作业同步</p>
-        <p className="mt-1 text-xs leading-relaxed text-gray-500">
-          这个功能要登统一认证，只在网页跑在<b>你自己电脑</b>上（localhost）时开放，
-          否则密码会经过部署方的服务器。在本地运行 <code className="rounded bg-gray-100 px-1">npm run dev</code>{" "}
-          打开即可用；否则用「+ 添加 DDL」手动记。
-        </p>
-      </div>
-    );
+    // 重新登录后要能再自动同步一次，否则 autoTried 会一直挡着
+    autoTried.current = false;
   }
 
   const connected = Boolean(status?.loggedIn);
@@ -216,21 +244,38 @@ export default function LmsSync({ onSynced }: Props) {
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={() => setPhase(phase === "login" ? "idle" : "login")}
-              className="rounded-lg border border-gray-200 px-3 py-1.5 text-xs text-gray-700 hover:bg-gray-50"
-            >
-              {phase === "login" ? "收起" : "登录畅课 →"}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => void bindBySso()}
+                disabled={busy}
+                className="rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-violet-700 disabled:opacity-40"
+              >
+                {busy ? "连接中…" : "连接畅课"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPhase(phase === "login" ? "idle" : "login")}
+                className="rounded-lg px-2 py-1.5 text-xs text-gray-400 hover:text-gray-600"
+              >
+                {phase === "login" ? "收起" : "用密码登录"}
+              </button>
+            </>
           )}
         </div>
       </div>
 
       <p className="mt-1.5 text-[11px] leading-relaxed text-gray-400">
-        登录一次统一认证，把 lms.szu.edu.cn 上的作业截止直接拉进这个列表。
-        密码不保存，只缓存畅课的登录态（存在本机 data/ 目录）。
+        畅课是独立于办事大厅的系统。刚登录过统一认证的话，点「连接畅课」直接换票进入，
+        不用再输密码。连上后作业截止会自动并进这个列表。
       </p>
+
+      {needRelogin && (
+        <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-2 text-[11px] leading-relaxed text-amber-700">
+          统一认证的登录票据已过期。到「我的」页退出登录，再用学号密码登一次，
+          畅课会自动一起连上（不需要在这里另外输密码）。
+        </p>
+      )}
 
       {/* ---------------- 登录表单 ---------------- */}
       {!connected && phase === "login" && (

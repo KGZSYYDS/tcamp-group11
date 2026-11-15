@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from "react";
 import { getProfile, saveProfile } from "@/lib/data";
 import type { SzUser } from "@/lib/szu-types";
 import LoginPanel from "@/components/LoginPanel";
-import WeChatImporter from "@/components/WeChatImporter";
 import {
   clearPersonal,
   clearTimetable,
@@ -57,42 +56,32 @@ export default function ProfilePanel({ session, onSignedIn, onSignOut }: Props) 
     const t = loadTimetable();
     setLocal(t);
     setPersonal(loadPersonal());
+    const fromTimetable = t?.profile;
 
-    // 登录时同步下来的课表自带学籍档案，比云端画像新，优先用它
-    const p = t?.profile;
-    if (p) {
-      const merged = {
-        college: p.college || "",
-        major: p.major || "",
-        grade: p.grade || "",
-        level: p.level || "undergraduate",
-        courses: t?.courses || [],
-      };
-      touched.current = true;
-      setCollege(merged.college);
-      setMajor(merged.major);
-      setGrade(merged.grade);
-      setLevel(merged.level);
-      setCoursesText(merged.courses.join("\n"));
-      setLoaded(true);
-      // 顺手把画像回写云端：日历的学院/年级过滤读的是这张表
-      saveProfile(merged).catch(() => {});
-      return;
-    }
-
+    // 画像优先级：云端 profiles（可能是用户手改过的）> 课表副本（只是学籍接口的原样快照）。
+    // 以前是课表副本无条件覆盖表单并自动回写云端，用户改过的学院/专业下次进来就被冲掉了。
+    // 也不在这里自动写云端了：要落库请点「保存画像」。
     getProfile()
       .then((p) => {
-        if (p && !touched.current) {
-          setCollege(p.college || "");
-          setMajor(p.major || "");
-          setGrade(p.grade || "");
-          setLevel(p.level || "undergraduate");
-          setCoursesText(p.courses.join("\n"));
-        }
+        if (touched.current) return;
+        setCollege(p?.college || fromTimetable?.college || "");
+        setMajor(p?.major || fromTimetable?.major || "");
+        setGrade(p?.grade || fromTimetable?.grade || "");
+        setLevel(p?.level || fromTimetable?.level || "undergraduate");
+        // 课表里的课程是本学期实到课程，比旧画像里的列表更可信
+        const list = t?.courses?.length ? t.courses : p?.courses || [];
+        setCoursesText(list.join("\n"));
         setLoaded(true);
       })
       .catch((e) => {
         // 游客态读云端画像可能被权限挡住，这不是用户要处理的错误 —— 手填就行
+        if (!touched.current && fromTimetable) {
+          setCollege(fromTimetable.college || "");
+          setMajor(fromTimetable.major || "");
+          setGrade(fromTimetable.grade || "");
+          setLevel(fromTimetable.level || "undergraduate");
+          setCoursesText((t?.courses || []).join("\n"));
+        }
         if (session) setError(e.message);
         setLoaded(true);
       });
@@ -250,11 +239,11 @@ export default function ProfilePanel({ session, onSignedIn, onSignOut }: Props) 
       <form onSubmit={save} className="rounded-xl bg-white p-5 shadow-sm sm:col-span-3">
         <h2 className="mb-1 font-medium">个人画像</h2>
         <p className="mb-4 text-xs text-gray-400">
-          用于「只看与我相关」：全校事件人人可见，学院 / 年级事件按画像匹配。仅自己可见。
+          「仅看相关」优先匹配你的学院。年级仅用于判断是否到了本科大四，决定是否显示答辩。画像仅自己可见。
           <br />
           {session
             ? "登录时已从学籍系统自动取回，下面的值可以直接改。"
-            : "没登录也能填，填完「只看与我相关」就会按学院 / 年级过滤。"}
+            : "没登录也可以填写并保存画像。"}
         </p>
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="text-sm">
@@ -337,7 +326,7 @@ export default function ProfilePanel({ session, onSignedIn, onSignOut }: Props) 
               <p>层次：{LEVEL_LABEL[session.level] || session.level}</p>
             </div>
             <p className="mt-3 text-xs text-gray-400">
-              统一认证登录，本机免登录 7 天。密码没有保存，课表存在这台设备的浏览器里。
+              统一认证登录，这台设备 7 天免登录。密码没有保存，课表存在浏览器的本地存储里。
             </p>
           </>
         ) : (
@@ -438,42 +427,6 @@ export default function ProfilePanel({ session, onSignedIn, onSignOut }: Props) 
         )}
       </div>
 
-      <WeChatImporter
-        onImported={(items, addedCount) => {
-          setPersonal(loadPersonal());
-          setImportMsg(
-            addedCount > 0
-              ? `从聊天记录里提出 ${items.length} 条，本机新增 ${addedCount} 条`
-              : `提出 ${items.length} 条，都是已存在的，没有重复写入`
-          );
-        }}
-      />
-
-      <div className="rounded-xl bg-white p-5 shadow-sm sm:col-span-2">
-        <h2 className="mb-1 font-medium">命令行采集（可选）</h2>
-        <p className="mb-3 text-xs text-gray-400">
-          只为批量任务保留：批量抓公文通与官网、全量扫微信群。
-          与网页共用同一份会话缓存，网页登录过之后命令行不用再输密码。
-        </p>
-        <ol className="space-y-2 text-xs text-gray-600">
-          <li>
-            <code className="rounded bg-gray-100 px-1 py-0.5">npm run collect:web</code>
-            <span className="ml-2 text-gray-400">官网公告 / 学术动态（免登录）</span>
-          </li>
-          <li>
-            <code className="rounded bg-gray-100 px-1 py-0.5">npm run collect:board</code>
-            <span className="ml-2 text-gray-400">公文通通知（要登录）</span>
-          </li>
-          <li>
-            <code className="rounded bg-gray-100 px-1 py-0.5">npm run ingest:notices</code>
-            <span className="ml-2 text-gray-400">抽时间与截止，写公共库</span>
-          </li>
-          <li>
-            <code className="rounded bg-gray-100 px-1 py-0.5">npm run meetings:all</code>
-            <span className="ml-2 text-gray-400">扫全部群，模型抽取后导入</span>
-          </li>
-        </ol>
-      </div>
     </div>
   );
 }

@@ -17,6 +17,7 @@ data/*
 data/board/*
 data/web/*
 !data/board/notices-latest.json
+!data/board/official-groups.json
 !data/web/notices-web-latest.json
 
 # 环境变量与密钥
@@ -29,10 +30,24 @@ data/web/*
 !public/szu-calendar-sync.zip
 szu-calendar-sync-v*/
 
+# Tailscale 免安装客户端（70MB 二进制，各自按需下载，不进仓库）
+Tailscale/
+
 # 系统与日志
 .DS_Store
 Thumbs.db
 *.log
 
+# Local browser audit artifacts
+.playwright-cli/
 # 本地工作区数据（不与协作者共享）
 .workbuddy/
+
+# 发布应用的标记文件（本机沙箱绑定，不入库）
+.wbapp_*.genie
+
+# Temporary local verification files
+.runtime-check/
+.cleanup-*.ps1
+.*-result.json
+
